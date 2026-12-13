@@ -1,5 +1,5 @@
 // IL - 01 Hangar
-// Start: first playable-frame marker. Finish: exit Hangar (map 1).
+// Start: first registered movement. Finish: exit Hangar (map 1).
 // Retail 3DO DOOM: Opera/RetroArch UDP + standalone 4DO process-memory reads.
 // Hook LiveSplit itself so a Windows/Wine timer can observe native Linux RetroArch.
 // Verified profile: image base 0x70000, MiniLoop argument frame 0xDFED4.
@@ -19,7 +19,7 @@ startup
     vars.udp.Connect("127.0.0.1", 55355);
     vars.request = System.Text.Encoding.ASCII.GetBytes(
         "READ_CORE_RAM 742ec 16\nREAD_CORE_RAM 741fc 4\nREAD_CORE_RAM 8a880 112\n" +
-        "READ_CORE_RAM dfed4 48\nREAD_CORE_RAM 9e98c 4\n");
+        "READ_CORE_RAM dfed4 48\nREAD_CORE_RAM 9e98c 4\nREAD_CORE_RAM 8dd78 16\n");
     // Auto-detect standalone 4DO; otherwise retain the cross-platform UDP path.
     vars.fourProcess = null;
     vars.ramBase = 0L;
@@ -39,6 +39,7 @@ startup
     vars.armed = false;
     vars.armedMap = 0U;
     vars.menuArmed = false;
+    vars.startView = null;
     vars.lastSplitMap = 0U;
     vars.finished = false;
     vars.doStart = false;
@@ -139,8 +140,8 @@ update
             }
             if (vars.ramBase != 0L)
             {
-                uint[] addresses = new uint[] { 0x742ECU, 0x741FCU, 0x8A880U, 0xDFED4U, 0x9E98CU };
-                int[] counts = new int[] {16,4,112,48,4};
+                uint[] addresses = new uint[] { 0x742ECU, 0x741FCU, 0x8A880U, 0xDFED4U, 0x9E98CU, 0x8DD78U };
+                int[] counts = new int[] {16,4,112,48,4,16};
                 for (int k=0;k<addresses.Length;k++)
                 {
                     byte[] bytes = fourProcess.ReadBytes(new IntPtr((long)vars.ramBase + addresses[k]), counts[k]);
@@ -149,7 +150,7 @@ update
                     if (vars.byteOrder == 2) for (int i=0;i<bytes.Length;i+=2) {byte t=bytes[i];bytes[i]=bytes[i+1];bytes[i+1]=t;}
                     vars.parts[addresses[k]] = bytes;
                 }
-                vars.waiting = vars.parts.Count == 5;
+                vars.waiting = vars.parts.Count == 6;
             }
         }
 
@@ -165,7 +166,7 @@ update
             uint address;
             if (!UInt32.TryParse(words[1], System.Globalization.NumberStyles.HexNumber,
                 System.Globalization.CultureInfo.InvariantCulture, out address)) continue;
-            int count = address == 0xDFED4U ? 48 : address == 0x742ECU ? 16 :
+            int count = address == 0xDFED4U ? 48 : (address == 0x742ECU || address == 0x8DD78U) ? 16 :
                 address == 0x741FCU || address == 0x9E98CU ? 4 : address == 0x8A880U ? 112 : 0;
             if (count == 0 || words.Length != count + 2) continue;
             byte[] bytes = new byte[count];
@@ -178,7 +179,7 @@ update
 
         }
 
-        if (vars.waiting && vars.parts.Count == 5)
+        if (vars.waiting && vars.parts.Count == 6)
         {
             vars.waiting = false;
             var parts = (Dictionary<uint, byte[]>)vars.parts;
@@ -223,16 +224,26 @@ update
                 vars.loading = !gameplay || !hasPlayer || wipe || demo;
                 if (!demo && mapValid && action <= 5)
                 {
-                    // Menu confirmation calls G_InitNew then G_RunGame/P_Start.
-                    // Start as that gameplay loop begins, including its load.
-                    bool startReady = !vars.individual || (hasPlayer && !wipe);
-                    if (vars.menuArmed && !menu && gameplay && startReady && (map == startMap || settings["anyStart"]))
+                    if (vars.menuArmed && !menu && gameplay && hasPlayer && !wipe &&
+                        (map == startMap || settings["anyStart"]))
                     {
-                        vars.doStart = true;
-                        vars.menuArmed = false;
-                        vars.lastSplitMap = 0U;
-                        vars.finished = false;
-                        print("3DO DOOM: " + (vars.individual ? "playable frame" : "difficulty confirmed") + ", level " + map);
+                        // DoWipe clears before the wipe runs. The renderer has already
+                        // set the initial camera, and ticks stay at zero during the wipe.
+                        byte[] view = parts[0x8DD78U];
+                        uint viewX = BitConverter.ToUInt32(view, 0);
+                        uint viewY = BitConverter.ToUInt32(view, 4);
+                        uint viewAngle = BitConverter.ToUInt32(view, 12);
+                        var startView = (Tuple<uint, uint, uint, uint>)vars.startView;
+                        if (startView == null || startView.Item1 != map || BitConverter.ToUInt32(data, 0) == 0)
+                            vars.startView = Tuple.Create(map, viewX, viewY, viewAngle);
+                        else if (viewX != startView.Item2 || viewY != startView.Item3 || viewAngle != startView.Item4)
+                        {
+                            vars.doStart = true;
+                            vars.menuArmed = false;
+                            vars.lastSplitMap = 0U;
+                            vars.finished = false;
+                            print("3DO DOOM: first movement, level " + map);
+                        }
                     }
                     // A single exit can remain visible for multiple samples.
                     if (gameplay && hasPlayer && action == 0 && !wipe && map != vars.lastSplitMap &&
@@ -241,8 +252,9 @@ update
                         vars.armed = true;
                         vars.armedMap = map;
                     }
+                    // The exit action persists during cleanup before intermission.
                     if (vars.armed && map == vars.armedMap && map != vars.lastSplitMap &&
-                        ((gameplay && (action == 2 || action == 3)) || intermission))
+                        ((!menu && (action == 2 || action == 3)) || intermission))
                     {
                         vars.doSplit = true;
                         vars.armed = false;
@@ -257,7 +269,7 @@ update
                     vars.armed = false;
                     vars.lastSplitMap = 0U;
                 }
-                if (menu && !demo) { vars.menuArmed = true; vars.armed = false; }
+                if (menu && !demo) { vars.menuArmed = true; vars.armed = false; vars.startView = null; }
                 if (demo) { vars.armed = false; vars.menuArmed = false; }
                 vars.lastMap = map;
                 vars.seen = true;
