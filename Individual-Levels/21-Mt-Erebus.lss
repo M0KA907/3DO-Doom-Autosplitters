@@ -1,0 +1,25 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Run version="1.8.0">
+  <GameIcon />
+  <GameName>DOOM (3DO)</GameName>
+  <CategoryName>IL - 21 Mt. Erebus</CategoryName>
+  <Metadata>
+    <Run id="" />
+    <Platform usesEmulator="True">3DO</Platform>
+    <Region>USA</Region>
+    <Variables />
+  </Metadata>
+  <Offset>00:00:00</Offset>
+  <AttemptCount>0</AttemptCount>
+  <AttemptHistory />
+  <Segments>
+    <Segment>
+      <Name>Mt. Erebus</Name>
+      <Icon />
+      <SplitTimes />
+      <BestSegmentTime />
+      <SegmentHistory />
+    </Segment>
+  </Segments>
+  <AutoSplitterSettings />
+</Run>
