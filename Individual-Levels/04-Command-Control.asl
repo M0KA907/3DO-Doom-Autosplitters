@@ -1,7 +1,6 @@
 // IL - 04 Command Control
 // Start: first registered movement. Finish: exit Command Control (map 4).
-// Retail 3DO DOOM: Opera/RetroArch UDP + standalone 4DO process-memory reads.
-// Hook LiveSplit itself so a Windows/Wine timer can observe native Linux RetroArch.
+// RetroArch: disable Network Commands and restart. Reads local memory or a Wine snapshot.
 // Verified profile: image base 0x70000, MiniLoop argument frame 0xDFED4.
 state("LiveSplit") { }
 
@@ -15,21 +14,18 @@ startup
     settings.Add("removeLoads", false, "Remove loading, wipes and intermissions from Game Time");
     settings.Add("anyStart", false, "Auto-start on any selected level (default: first level in split file)");
     settings.Add("bootReset", true, "Auto-reset when the emulator returns to a fresh boot");
-    vars.udp = new System.Net.Sockets.UdpClient();
-    vars.udp.Connect("127.0.0.1", 55355);
-    vars.request = System.Text.Encoding.ASCII.GetBytes(
-        "READ_CORE_RAM 742ec 16\nREAD_CORE_RAM 741fc 4\nREAD_CORE_RAM 8a880 112\n" +
-        "READ_CORE_RAM dfed4 48\nREAD_CORE_RAM 9e98c 4\nREAD_CORE_RAM 8dd78 16\n");
-    // Auto-detect standalone 4DO; otherwise retain the cross-platform UDP path.
-    vars.fourProcess = null;
+    string runtime = Environment.GetEnvironmentVariable("WINE_HOST_XDG_RUNTIME_DIR")
+        ?? Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+    vars.sample = String.IsNullOrEmpty(runtime) ? null :
+        @"Z:" + runtime.Replace('/', '\\') + @"\doom3do\sample";
+    vars.lastStamp = 0L;
+    vars.emulator = null;
     vars.ramBase = 0L;
     vars.byteOrder = 0;
     vars.nextProcessCheck = 0L;
     vars.nextScan = 0L;
-    vars.source = "Opera/RetroArch";
+    vars.source = "";
     vars.clock = System.Diagnostics.Stopwatch.StartNew();
-    vars.waiting = false;
-    vars.sent = -1000L;
     vars.received = -1000L;
     vars.parts = new Dictionary<uint, byte[]>();
     vars.valid = false;
@@ -45,7 +41,6 @@ startup
     vars.doStart = false;
     vars.doSplit = false;
     vars.doReset = false;
-    print("3DO DOOM: auto-detecting 4DO or waiting for Opera/RetroArch on localhost:55355");
 }
 
 update
@@ -56,30 +51,42 @@ update
     long now = vars.clock.ElapsedMilliseconds;
     try
     {
-        bool direct4DO = false;
-        if (vars.fourProcess != null && vars.fourProcess.HasExited)
+        if (vars.emulator != null && vars.emulator.HasExited)
         {
-            vars.fourProcess.Dispose();
-            vars.fourProcess = null;
-            vars.ramBase = 0L;
+            vars.emulator.Dispose();
+            vars.emulator = null;
+            vars.source = "";
         }
-        if (vars.fourProcess == null && now >= vars.nextProcessCheck)
+        if (vars.emulator == null && now >= vars.nextProcessCheck)
         {
             vars.nextProcessCheck = now + 1000L;
-            foreach (var candidateProcess in System.Diagnostics.Process.GetProcessesByName("4DO"))
+            foreach (string name in new string[] { "4DO", "retroarch" })
             {
-                if (candidateProcess.HasExited) { candidateProcess.Dispose(); continue; }
-                vars.fourProcess = candidateProcess;
-                break;
+                if (name == "retroarch" && vars.sample != null) break;
+                var processes = System.Diagnostics.Process.GetProcessesByName(name);
+                foreach (var candidate in processes)
+                {
+                    bool use = !candidate.HasExited && vars.emulator == null &&
+                        (name == "4DO" || processes.Length == 1);
+                    if (use && name == "retroarch")
+                    {
+                        use = false;
+                        foreach (System.Diagnostics.ProcessModule module in candidate.Modules)
+                            if (String.Equals(module.ModuleName, "opera_libretro.dll", StringComparison.OrdinalIgnoreCase))
+                                use = true;
+                    }
+                    if (use) vars.emulator = candidate;
+                    else candidate.Dispose();
+                }
+                if (vars.emulator != null) break;
             }
         }
-        direct4DO = vars.fourProcess != null;
-        string source = direct4DO ? "4DO" : "Opera/RetroArch";
+        string source = vars.emulator == null ? "local snapshot" : vars.emulator.ProcessName;
+        bool direct4DO = String.Equals(source, "4DO", StringComparison.OrdinalIgnoreCase);
         if (vars.source != source)
         {
             vars.source = source;
             vars.parts.Clear();
-            vars.waiting = false;
             vars.valid = false;
             vars.loading = true;
             vars.armed = false;
@@ -91,19 +98,15 @@ update
             vars.received = -1000L;
             vars.nextScan = 0L;
             vars.ramBase = 0L;
-            while (vars.udp.Available > 0)
-            {
-                System.Net.IPEndPoint stalePeer = null;
-                vars.udp.Receive(ref stalePeer);
-            }
             print("3DO DOOM: using " + source);
         }
-        if (direct4DO)
+        uint[] addresses = new uint[] { 0x742ECU, 0x741FCU, 0x8A880U, 0xDFED4U, 0x9E98CU, 0x8DD78U };
+        int[] counts = new int[] {16,4,112,48,4,16};
+        vars.valid = false;
+        vars.parts.Clear();
+        if (vars.emulator != null)
         {
-            var fourProcess = (System.Diagnostics.Process)vars.fourProcess;
-            vars.valid = false;
-            vars.parts.Clear();
-            vars.waiting = false;
+            var emulator = (System.Diagnostics.Process)vars.emulator;
             if (vars.ramBase == 0L && now >= vars.nextScan)
             {
                 vars.nextScan = now + 1000L;
@@ -112,76 +115,78 @@ update
                     "E3 A0 10 02 E5 1F 00 FC E5 80 10 00 E1 A0 F0 0E",
                     "10 02 E3 A0 00 FC E5 1F 10 00 E5 80 F0 0E E1 A0"
                 };
-                foreach (var page in fourProcess.MemoryPages(true))
+                long found = 0L;
+                foreach (var page in emulator.MemoryPages(direct4DO))
                 {
                     long size = (long)page.RegionSize;
-                    if (size < 16 || size > 64 * 1024 * 1024) continue;
-                    var scanner = new SignatureScanner(fourProcess, page.BaseAddress, (int)size);
-                    for (int order = 0; order < signatures.Length; order++)
+                    if (size < (direct4DO ? 16 : 2 * 1024 * 1024) || size > 64 * 1024 * 1024) continue;
+                    var scanner = new SignatureScanner(emulator, page.BaseAddress, (int)size);
+                    for (int order = 0; order < (direct4DO ? signatures.Length : 1); order++)
                     {
                         foreach (IntPtr match in scanner.ScanAll(new SigScanTarget(signatures[order]), 4))
                         {
                             long candidate = match.ToInt64() - 0x742EC;
                             if (candidate <= 0) continue;
-                            byte[] pointer = fourProcess.ReadBytes(new IntPtr(candidate + 0x741FC), 4);
+                            if (!direct4DO && (candidate < page.BaseAddress.ToInt64() ||
+                                candidate + 0x200000 > page.BaseAddress.ToInt64() + size)) continue;
+                            byte[] pointer = emulator.ReadBytes(new IntPtr(candidate + 0x741FC), 4);
                             if (pointer == null || pointer.Length != 4) continue;
                             if (order == 1) Array.Reverse(pointer);
                             if (order == 2) { byte t=pointer[0]; pointer[0]=pointer[1]; pointer[1]=t; t=pointer[2]; pointer[2]=pointer[3]; pointer[3]=t; }
                             if (BitConverter.ToUInt32(pointer,0) != 0x8A8CCU) continue;
-                            vars.ramBase = candidate;
+                            if (!direct4DO && found != 0L)
+                            {
+                                // A rewind or save buffer could contain the same game image.
+                                found = -1L;
+                                break;
+                            }
+                            found = candidate;
                             vars.byteOrder = order;
-                            print("3DO DOOM: found 4DO RAM at 0x" + candidate.ToString("X"));
-                            break;
+                            if (direct4DO) break;
                         }
-                        if (vars.ramBase != 0L) break;
+                        if (found < 0L || (direct4DO && found != 0L)) break;
                     }
-                    if (vars.ramBase != 0L) break;
+                    if (found < 0L || (direct4DO && found != 0L)) break;
+                }
+                if (found > 0L)
+                {
+                    vars.ramBase = found;
+                    print("3DO DOOM: found " + source + " RAM at 0x" + found.ToString("X"));
                 }
             }
             if (vars.ramBase != 0L)
             {
-                uint[] addresses = new uint[] { 0x742ECU, 0x741FCU, 0x8A880U, 0xDFED4U, 0x9E98CU, 0x8DD78U };
-                int[] counts = new int[] {16,4,112,48,4,16};
                 for (int k=0;k<addresses.Length;k++)
                 {
-                    byte[] bytes = fourProcess.ReadBytes(new IntPtr((long)vars.ramBase + addresses[k]), counts[k]);
+                    byte[] bytes = emulator.ReadBytes(new IntPtr((long)vars.ramBase + addresses[k]), counts[k]);
                     if (bytes == null || bytes.Length != counts[k]) { vars.ramBase=0L; vars.parts.Clear(); break; }
                     if (vars.byteOrder == 1) for (int i=0;i<bytes.Length;i+=4) Array.Reverse(bytes,i,4);
                     if (vars.byteOrder == 2) for (int i=0;i<bytes.Length;i+=2) {byte t=bytes[i];bytes[i]=bytes[i+1];bytes[i+1]=t;}
                     vars.parts[addresses[k]] = bytes;
                 }
-                vars.waiting = vars.parts.Count == 6;
+            }
+        }
+        else if (vars.sample != null && System.IO.File.Exists((string)vars.sample))
+        {
+            byte[] frame = System.IO.File.ReadAllBytes((string)vars.sample);
+            long stamp = frame.Length == 208 ? BitConverter.ToInt64(frame, 0) : 0L;
+            long utc = DateTime.UtcNow.Ticks / 10000L - 62135596800000L;
+            if (stamp > vars.lastStamp && stamp <= utc && stamp > utc - 500L)
+            {
+                vars.lastStamp = stamp;
+                int offset = 8;
+                for (int k = 0; k < addresses.Length; k++)
+                {
+                    byte[] bytes = new byte[counts[k]];
+                    Array.Copy(frame, offset, bytes, 0, bytes.Length);
+                    vars.parts[addresses[k]] = bytes;
+                    offset += bytes.Length;
+                }
             }
         }
 
-        if (!direct4DO)
+        if (vars.parts.Count == 6)
         {
-        while (vars.udp.Available > 0)
-        {
-            System.Net.IPEndPoint peer = null;
-            byte[] packet = vars.udp.Receive(ref peer);
-            string[] words = System.Text.Encoding.ASCII.GetString(packet).Split(
-                new char[] { ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            if (!vars.waiting || words.Length < 3 || words[0] != "READ_CORE_RAM") continue;
-            uint address;
-            if (!UInt32.TryParse(words[1], System.Globalization.NumberStyles.HexNumber,
-                System.Globalization.CultureInfo.InvariantCulture, out address)) continue;
-            int count = address == 0xDFED4U ? 48 : (address == 0x742ECU || address == 0x8DD78U) ? 16 :
-                address == 0x741FCU || address == 0x9E98CU ? 4 : address == 0x8A880U ? 112 : 0;
-            if (count == 0 || words.Length != count + 2) continue;
-            byte[] bytes = new byte[count];
-            bool good = true;
-            for (int i = 0; i < count; i++)
-                if (!Byte.TryParse(words[i + 2], System.Globalization.NumberStyles.HexNumber,
-                    System.Globalization.CultureInfo.InvariantCulture, out bytes[i])) { good = false; break; }
-            if (good) vars.parts[address] = bytes;
-        }
-
-        }
-
-        if (vars.waiting && vars.parts.Count == 6)
-        {
-            vars.waiting = false;
             var parts = (Dictionary<uint, byte[]>)vars.parts;
             byte[] code = parts[0x742ECU];
             vars.valid = BitConverter.ToUInt32(code, 0) == 0xE3A01002U &&
@@ -275,24 +280,11 @@ update
                 vars.seen = true;
                 vars.received = now;
             }
-            else { if (direct4DO) vars.ramBase = 0L; vars.loading = true; vars.armed = false; vars.menuArmed = false; }
-        }
-        if (!direct4DO)
-        {
-        if (now - vars.sent > 250) { vars.waiting = false; }
-        if (!vars.waiting && now - vars.sent >= 15)
-        {
-            vars.parts.Clear();
-            byte[] request = vars.request;
-            vars.udp.Send(request, request.Length);
-            vars.sent = now;
-            vars.waiting = true;
-        }
+            else { vars.ramBase = 0L; vars.loading = true; vars.armed = false; vars.menuArmed = false; }
         }
     }
-    catch (System.Net.Sockets.SocketException)
+    catch (System.IO.IOException)
     {
-        vars.waiting = false;
         vars.valid = false;
         vars.loading = true;
         vars.armed = false;
@@ -308,8 +300,8 @@ update
     }
     catch (System.InvalidOperationException)
     {
-        if (vars.fourProcess != null) vars.fourProcess.Dispose();
-        vars.fourProcess = null;
+        if (vars.emulator != null) vars.emulator.Dispose();
+        vars.emulator = null;
         vars.ramBase = 0L;
         vars.valid = false;
         vars.loading = true;
@@ -330,4 +322,4 @@ start { return vars.valid && vars.doStart; }
 split { return vars.valid && vars.doSplit; }
 reset { return vars.valid && vars.doReset; }
 isLoading { return settings["removeLoads"] && vars.loading; }
-shutdown { if (vars.udp != null) vars.udp.Close(); if (vars.fourProcess != null) vars.fourProcess.Dispose(); }
+shutdown { if (vars.emulator != null) vars.emulator.Dispose(); }
